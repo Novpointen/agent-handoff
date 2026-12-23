@@ -1,0 +1,24 @@
+{
+  "scope": {
+    "environment": "demo",
+    "threadId": "t1",
+    "branch": "main",
+    "revision": "7",
+    "handoffId": "h1",
+    "targetSession": "codex:s2"
+  },
+  "messages": [
+    {
+      "threadId": "t1",
+      "itemId": "1",
+      "role": "user",
+      "text": "Send both drafts."
+    }
+  ],
+  "references": [
+    {
+      "from": "3",
+      "to": "2"
+    }
+  ]
+}

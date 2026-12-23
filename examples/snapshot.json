@@ -1,0 +1,18 @@
+{
+  "scope": {
+    "environment": "demo",
+    "threadId": "t1",
+    "branch": "main",
+    "revision": "7",
+    "handoffId": "h1",
+    "targetSession": "codex:s2"
+  },
+  "messages": [
+    {"threadId":"t1","itemId":"1","role":"user","text":"Send both drafts."},
+    {"threadId":"t1","itemId":"2","role":"assistant","text":"A is public. B is private."},
+    {"threadId":"t1","itemId":"3","role":"user","text":"Cancel sending. Preview A only."},
+    {"threadId":"t1","itemId":"4","role":"assistant","text":"I will prepare the preview."},
+    {"threadId":"t1","itemId":"5","role":"control","text":"Continue where you left off."}
+  ],
+  "references": [{"from":"3","to":"2"}]
+}

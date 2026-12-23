@@ -1,0 +1,9 @@
+.DS_Store
+node_modules/
+.env
+.env.*
+*.log
+local/
+*.local.json
+*.private.json
+coverage/

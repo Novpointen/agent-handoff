@@ -1,0 +1,14 @@
+{
+  "name": "agent-handoff",
+  "version": "0.1.0",
+  "description": "Offline preflight checks for cross-agent history transfers",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": "./src/handoff.mjs",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node experiments/replay.mjs"
+  }
+}
