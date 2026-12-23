@@ -1,7 +1,7 @@
 {
   "name": "agent-handoff",
-  "version": "0.1.0",
-  "description": "Offline preflight checks for cross-agent history transfers",
+  "version": "0.2.0",
+  "description": "Cross-agent history checks and an opt-in T3 Code server patch",
   "license": "MIT",
   "private": true,
   "type": "module",

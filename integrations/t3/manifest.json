@@ -1,0 +1,34 @@
+{
+  "commit": "7d83e0cad934e53da313b1e4e410695d9706669d",
+  "patch": "b2b7230f45129c3eed200127fa0382d80063d19be5bdb85beb86010f242564d9",
+  "files": {
+    "apps/server/src/orchestration-v2/AgentHandoff.ts": {
+      "before": null,
+      "after": "3a933cc1d5e7ef21a64cdc56566774308f4b861075f0f2565a15bb94cdd95440"
+    },
+    "apps/server/src/orchestration-v2/AgentHandoff.test.ts": {
+      "before": null,
+      "after": "3786e4e3942f524e241cf653e6c0ac1ead8943ec1d053b0f1fff64e28177f61b"
+    },
+    "apps/server/src/orchestration-v2/ContextHandoffDelivery.ts": {
+      "before": "36dfe766e702ab6e67f19163f264d3cd70dc881e1b32ac71b470096d9ab06045",
+      "after": "4a06a4ee8cd5621da4cdfb9fe255f36c5e9970e0ce6e3eba8c24103b573ccd1a"
+    },
+    "apps/server/src/orchestration-v2/ContextHandoffService.ts": {
+      "before": "4896d5d70c800711fb7983a274a6f2c4f5a6d27a5133a5831206f8364fa2c2b4",
+      "after": "bd204da69f203a602c74c864a9552722739866e4060ef5b358461face16b69f7"
+    },
+    "apps/server/src/orchestration-v2/Orchestrator.ts": {
+      "before": "290319ebfb2cce731161be75e705d1eb21a7eb572e063be30635ca867043e923",
+      "after": "f2b375d669a7a6f85b8b8a5e2025decdc2ee9c8ce3a400851ef6c35d2afc34f7"
+    },
+    "packages/contracts/src/orchestrationV2.ts": {
+      "before": "4db862bffa2ce4787e4e83bf817d82b0c44bdbcc717ce3e336f04261a717375c",
+      "after": "e9fae0adaafccf564367d8f06069e4c9eecc9fbf0f28fef0b168e6b5265ca16b"
+    },
+    "packages/provider-core/src/server/handoffBudget.ts": {
+      "before": "df449d15cd8930b15181834b5bc34d5fdcf58bcb58b80bb0039337ba9f43fe1b",
+      "after": "8780f8f2edd748d6f4ecbb0c89481ab6853053a697292253b4628f3ab40f25e5"
+    }
+  }
+}

@@ -1,0 +1,713 @@
+diff --git a/apps/server/src/orchestration-v2/AgentHandoff.test.ts b/apps/server/src/orchestration-v2/AgentHandoff.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a38851326df5836d99873e82e92a9355112962b
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/AgentHandoff.test.ts
+@@ -0,0 +1,333 @@
++import { vi } from "vite-plus/test";
++import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
++import { assert, it } from "@effect/vitest";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Schema from "effect/Schema";
++import {
++  ComposerContextId,
++  EnvironmentId,
++  MessageId,
++  OrchestrationV2ContextHandoffJson,
++  type OrchestrationV2TurnItem,
++  type OrchestrationV2ProviderThread,
++  ProviderDriverKind,
++  ProviderInstanceId,
++  ProviderThreadId,
++  RunId,
++  ThreadId,
++  TurnItemId,
++} from "@t3tools/contracts";
++import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
++import { historyCost } from "@t3tools/provider-core/server/handoffBudget";
++import * as Service from "./ContextHandoffService.ts";
++import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
++
++const threadId = ThreadId.make("example");
++const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
++const name = ProviderInstanceId.make("antigravity");
++const target: OrchestrationV2ProviderThread = {
++  id: ProviderThreadId.make("target"),
++  driver: ProviderDriverKind.make("antigravity"),
++  providerInstanceId: name,
++  providerSessionId: null,
++  appThreadId: threadId,
++  ownerNodeId: null,
++  nativeThreadRef: {
++    driver: ProviderDriverKind.make("antigravity"),
++    strength: "strong",
++    nativeId: "example-native",
++  },
++  nativeConversationHeadRef: null,
++  status: "idle",
++  firstRunOrdinal: null,
++  lastRunOrdinal: null,
++  handoffIds: [],
++  forkedFrom: null,
++  createdAt: now,
++  updatedAt: now,
++};
++function item(i: number, text: string, user = false): OrchestrationV2TurnItem {
++  const base = {
++    id: TurnItemId.make("i-" + i),
++    threadId,
++    runId: null,
++    nodeId: null,
++    providerThreadId: null,
++    providerTurnId: null,
++    nativeItemRef: null,
++    parentItemId: null,
++    ordinal: i,
++    status: "completed" as const,
++    title: null,
++    startedAt: now,
++    completedAt: now,
++    updatedAt: now,
++    messageId: MessageId.make("msg-" + i),
++    text,
++  };
++  return user
++    ? {
++        ...base,
++        createdBy: "user",
++        creationSource: "web",
++        type: "user_message",
++        inputIntent: "turn_start",
++        attachments: [],
++      }
++    : { ...base, type: "assistant_message", streaming: false };
++}
++const answer = item(2, "A = preview, B = private");
++const reply = item(
++  3,
++  "[A](t3-context://v1/response/plan) Cancel /send. Preview A." + " ".repeat(2100),
++  true,
++);
++if (reply.type !== "user_message") throw new Error("Invalid fixture");
++const reference = {
++  version: 1,
++  kind: "response",
++  contextId: ComposerContextId.make("plan"),
++  label: "Plan",
++  itemId: answer.id,
++  citation: {
++    version: 1,
++    environmentId: EnvironmentId.make("local"),
++    threadId,
++    messageId: MessageId.make("msg-2"),
++    text: "A = preview",
++    start: 0,
++    end: 11,
++    prefix: "",
++    suffix: "",
++  },
++} as const;
++const correction = { ...reply, context: { version: 1, records: [reference] } as const };
++const request = {
++  threadId,
++  targetRunId: RunId.make("target-run"),
++  transferId: null,
++  agentHandoffSwitch: true,
++  fromProviderThreadIds: [ProviderThreadId.make("source")],
++  toProviderThreadId: target.id,
++  fromProviderInstanceId: ProviderInstanceId.make("codex"),
++  toProviderInstanceId: name,
++  coveredRunOrdinals: { from: 1, to: 1 },
++  createdAt: now,
++  strategy: "full_thread_summary",
++  items: [
++    item(1, "Send both", true),
++    answer,
++    correction,
++    ...Array.from({ length: 60 }, (_, i) => item(i + 4, "x".repeat(2000))),
++    item(64, "Continue", true),
++  ],
++} as const;
++
++const serviceLayer = Service.layer.pipe(
++  Layer.provide(IdAllocator.layer),
++  Layer.provide(NodeCrypto.layerSecureRandom),
++);
++const mode = (value: string) => {
++  vi.stubEnv("T3CODE_AGENT_HANDOFF", value);
++};
++const restore = Effect.sync(() => {
++  vi.unstubAllEnvs();
++});
++const codec = Schema.fromJsonString(OrchestrationV2ContextHandoffJson);
++const encode = Schema.encodeEffect(codec);
++const decode = Schema.decodeUnknownEffect(codec);
++it.layer(serviceLayer)("Agent Handoff", (test) => {
++  test.effect("observe and default agree, protect survives serialization and both exits", () =>
++    Effect.gen(function* () {
++      const service = yield* Service.ContextHandoffServiceV2;
++      mode("off");
++      const native = yield* service.prepareProviderHandoff(request);
++      assert.isFalse(native.history!.messages.some((m) => m.itemId === reply.id));
++      mode("observe");
++      const observed = yield* service.prepareProviderHandoff(request);
++      assert.deepEqual(native.history, observed.history);
++      mode("protect");
++      const protectedRow = yield* service.prepareProviderHandoff(request);
++      const durable = yield* decode(yield* encode(protectedRow));
++      const history = durable.history!;
++      assert.deepEqual(
++        history.agentHandoff?.required,
++        ["i-1", "i-3", "i-64", "i-2"].map((id) => TurnItemId.make(id)),
++      );
++      const allowed = new Set([
++        ...native.history!.messages.map((m) => m.itemId),
++        ...history.agentHandoff!.required,
++      ]);
++      assert.isTrue(history.messages.every((m) => allowed.has(m.itemId)));
++      for (const nativeInject of [true, false]) {
++        const writes: string[] = [];
++        const result = yield* deliverContextHandoffs({
++          handoffs: [durable],
++          providerThread: target,
++          budget: 7500,
++          alreadyDeliveredItemIds: new Set(),
++          persist: (h) =>
++            Effect.sync(() => {
++              writes.push(h.delivery!.status);
++            }),
++          inject: (h) => {
++            assert.isAtMost(historyCost(h.messages, h.context), 7500);
++            assert.include(
++              h.messages.map((m) => m.itemId),
++              answer.id,
++            );
++            assert.include(
++              h.messages.find((m) => m.itemId === reply.id)!.text,
++              "Cancel /\u2060send",
++            );
++            return Effect.succeed(nativeInject);
++          },
++        });
++        if (!nativeInject) {
++          const text = withInlineContext(result.context, "Now");
++          assert.include(text, "A = preview");
++          assert.include(text, "Cancel /\u2060send");
++          assert.isTrue(text.endsWith("User message:\nNow"));
++        } else assert.equal(result.context, "");
++        yield* result.delivered;
++        assert.deepEqual(writes, ["pending", nativeInject ? "injected" : "inline"]);
++      }
++      const dedup = yield* deliverContextHandoffs({
++        handoffs: [durable],
++        providerThread: target,
++        budget: 7500,
++        alreadyDeliveredItemIds: new Set([answer.id]),
++        persist: () => Effect.void,
++      });
++      assert.notInclude(dedup.context, "A = preview");
++      assert.include(dedup.context, "Cancel /\u2060send");
++    }).pipe(Effect.ensuring(restore)),
++  );
++
++  test.effect(
++    "reject scope drift, tampering, disabled mode, merge and overflow before writes",
++    () =>
++      Effect.gen(function* () {
++        mode("protect");
++        const service = yield* Service.ContextHandoffServiceV2;
++        const row = yield* service.prepareProviderHandoff(request);
++        const altered = {
++          ...row,
++          history: { ...row.history!, messages: row.history!.messages.slice(1) },
++        };
++        for (const options of [
++          { budget: 250 },
++          { handoffs: [altered] },
++          { handoffs: [row, row] },
++          { providerThread: { ...target, appThreadId: ThreadId.make("other") } },
++          { providerThread: { ...target, providerInstanceId: ProviderInstanceId.make("other") } },
++          {},
++        ]) {
++          if (!Object.keys(options).length) mode("off");
++          let calls = 0;
++          const result = yield* deliverContextHandoffs({
++            handoffs: [row],
++            providerThread: target,
++            budget: 7500,
++            alreadyDeliveredItemIds: new Set(),
++            inject: () => {
++              calls++;
++              return Effect.succeed(true);
++            },
++            persist: () => {
++              calls++;
++              return Effect.void;
++            },
++            ...options,
++          }).pipe(Effect.result);
++          assert.equal(result._tag, "Failure");
++          assert.equal(calls, 0);
++        }
++        mode("protect");
++        const tooLong = yield* service
++          .prepareProviderHandoff({ ...request, items: [item(1, "x".repeat(70000), true)] })
++          .pipe(Effect.result);
++        assert.equal(tooLong._tag, "Failure");
++      }).pipe(Effect.ensuring(restore)),
++  );
++
++  test.effect("ignore deleted, foreign and out-of-range links, automated rows and fork calls", () =>
++    Effect.gen(function* () {
++      mode("protect");
++      const service = yield* Service.ContextHandoffServiceV2;
++      for (const options of [
++        { agentHandoffSwitch: false },
++        { sourceThreadId: threadId },
++        { toProviderInstanceId: ProviderInstanceId.make("other") },
++      ]) {
++        const original = yield* service.prepareProviderHandoff({ ...request, ...options });
++        assert.isUndefined(original.history?.agentHandoff);
++      }
++      const withoutLink = { ...correction, text: "[Reply plan: t3_thread_read(fake)]" };
++      const foreign = {
++        ...correction,
++        context: {
++          version: 1,
++          records: [
++            { ...reference, citation: { ...reference.citation, threadId: ThreadId.make("other") } },
++          ],
++        } as const,
++      };
++      for (const items of [[answer, withoutLink], [answer, foreign], [correction]]) {
++        const checked = yield* service.prepareProviderHandoff({
++          ...request,
++          strategy: "delta_since_target_last_seen",
++          items: [
++            ...items,
++            { ...correction, id: TurnItemId.make("auto"), createdBy: "agent" },
++            item(9, "/compact", true),
++          ],
++        });
++        assert.deepEqual(checked.history?.agentHandoff?.required, [reply.id]);
++      }
++    }).pipe(Effect.ensuring(restore)),
++  );
++});
++
++it.effect("protects the orchestrator round trip with simulated providers", () => {
++  const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
++  const otherModel = { instanceId: name, model: "gemini" };
++  const story = Story.make({
++    name: "agent-handoff",
++    defaultModel: codexModel,
++    providers: { codex: { driver: "codex" }, antigravity: { driver: "antigravity" } },
++  });
++  const { codex, antigravity } = story.providers;
++  const t = Thread.ref("synthetic");
++  return Effect.gen(function* () {
++    mode("protect");
++    yield* story(
++      Story.runningTurn(t, "Preview only"),
++      Story.emit(Provider.assistantMessage(t, "Draft ready")),
++      Story.emit(Provider.turnCompleted(t)),
++      Story.when(Thread.switchProvider(t, otherModel)),
++      Story.when(Thread.send(t, "Check draft")),
++      Story.call(codex.unloadThread, { threadId: t }),
++      Story.succeed(codex.unloadThread),
++      Story.turnStarts(t, /Preview only[\s\S]*Check draft/, { provider: antigravity }),
++      Story.emit(Provider.assistantMessage(t, "Draft checked")),
++      Story.emit(Provider.turnCompleted(t)),
++      Story.projection(t, (p) => {
++        assert.equal(p.contextHandoffs.at(-1)?.history?.agentHandoff?.target, "antigravity");
++      }),
++      Story.when(Thread.switchProvider(t, codexModel)),
++      Story.when(Thread.send(t, "Continue")),
++      Story.call(antigravity.unloadThread, { threadId: t }),
++      Story.succeed(antigravity.unloadThread),
++      Story.turnStarts(t, /Check draft[\s\S]*Continue/, { provider: codex }),
++      Story.emit(Provider.turnCompleted(t)),
++      Story.projection(t, (p) => {
++        assert.equal(p.contextHandoffs.at(-1)?.history?.agentHandoff?.target, "codex");
++      }),
++      Story.runs(t, ["completed", "completed", "completed"]),
++    );
++  }).pipe(Effect.ensuring(restore));
++});
+diff --git a/apps/server/src/orchestration-v2/AgentHandoff.ts b/apps/server/src/orchestration-v2/AgentHandoff.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b00a24f10d96558c655dfe90c1995c48189a20eb
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/AgentHandoff.ts
+@@ -0,0 +1,133 @@
++// oxlint-disable-next-line effecttsgo/node-builtin-import -- synchronous digest for persisted selections.
++import * as NodeCrypto from "node:crypto";
++import { isCompactionCommandMessage } from "@t3tools/contracts";
++import type {
++  OrchestrationV2HistoricalMessage as Message,
++  OrchestrationV2ContextHandoff as Handoff,
++  ThreadId,
++  TurnItemId,
++} from "@t3tools/contracts";
++import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
++import { historyCost, selectHistory } from "@t3tools/provider-core/server/handoffBudget";
++import type { ProviderSwitchHistoryItem } from "./ProjectionStore.ts";
++
++export function handoffMode() {
++  const value = process.env.T3CODE_AGENT_HANDOFF;
++  return value === "observe" || value === "protect" ? value : "off";
++}
++
++// Only index rows already visible to this switch. Never look up a different
++// thread, resolve a free-text pointer, or add a record from the citation itself.
++export function switchRequirements(
++  items: readonly ProviderSwitchHistoryItem[],
++  messages: readonly Message[],
++  threadId: ThreadId,
++) {
++  const users = new Set<TurnItemId>();
++  const targets = new Set<TurnItemId>();
++  const replies = new Map<TurnItemId, { text: string; messageId: string }>();
++  const byId = new Map(messages.map((m) => [m.itemId, m]));
++  if (byId.size !== messages.length || messages.some((m) => m.threadId !== threadId)) return null;
++  for (const item of items) {
++    // ProjectionStore.visitHistory uses these placeholders only for types
++    // outside HANDOFF_HISTORY_ITEM_TYPES_LIST, never for user messages.
++    if ("skipped" in item) continue;
++    if (item.type === "assistant_message" && !item.textOmitted && byId.has(item.id))
++      replies.set(item.id, item);
++    if (item.type !== "user_message" || item.createdBy !== "user") continue;
++    if (
++      item.scheduledTaskId ||
++      item.senderThreadId ||
++      item.linkedSender ||
++      item.idleCompaction ||
++      item.workflowScript
++    )
++      continue;
++    if (item.textOmitted) return null;
++    const row = byId.get(item.id);
++    if (!row || row.kind !== "user_message") return null;
++    if (row.usageLimitResume || (row.compactionCommand ?? isCompactionCommandMessage(row)))
++      continue;
++    users.add(row.itemId);
++    if (!item.context?.records.length) continue;
++    const links = new Set(
++      collectComposerContextReferences(item.text)
++        .filter((ref) => ref.kind === "response")
++        .map((ref) => ref.contextId),
++    );
++    for (const record of item.context.records) {
++      if (record.kind !== "response" || !("citation" in record) || !links.has(record.contextId))
++        continue;
++      const quoted = record.citation;
++      const original = replies.get(record.itemId);
++      // A delta may reference an earlier, already delivered turn. Never fetch
++      // beyond the supplied range. External links retain only T3's pointer.
++      if (quoted.threadId !== threadId || original === undefined) continue;
++      if (
++        original.messageId !== quoted.messageId ||
++        !quoted.text ||
++        original.text.slice(quoted.start, quoted.end) !== quoted.text
++      )
++        return null;
++      targets.add(record.itemId);
++    }
++  }
++  return { users, targets, required: [...users, ...targets] };
++}
++
++// Local integrity check across T3's persistence boundary, not authentication.
++// Specify fields explicitly: decoding a schema may change JSON key order.
++export function snapshotMark(
++  handoff: Pick<Handoff, "id" | "threadId" | "toProviderThreadId" | "targetRunId">,
++  target: string,
++  required: readonly string[],
++  messages: readonly Message[],
++) {
++  return NodeCrypto.createHash("sha256")
++    .update(
++      JSON.stringify([
++        handoff.id,
++        handoff.threadId,
++        handoff.toProviderThreadId,
++        handoff.targetRunId,
++        target,
++        required,
++        messages.map((m) => [
++          m.threadId,
++          m.itemId,
++          m.runId,
++          m.providerThreadId,
++          m.status,
++          m.runStatus,
++          m.role,
++          m.kind,
++          m.usageLimitResume,
++          m.compactionCommand,
++          m.text,
++        ]),
++      ]),
++    )
++    .digest("hex");
++}
++
++export function protectSelection(
++  input: Parameters<typeof selectHistory>[0],
++  native: ReturnType<typeof selectHistory>,
++  required: readonly TurnItemId[],
++) {
++  const pins = new Set(required);
++  if (pins.size !== required.length || !pins.size) return null;
++  const allowed = new Set([...pins, ...native.messages.map((m) => m.itemId)]);
++  const selected = selectHistory({ ...input, agentHandoff: { pins, allowed } });
++  // The selector returns the original objects. Identity and sequence establish
++  // exact coverage, including command escaping already performed by delivery.
++  const expected = input.messages.filter((m) => pins.has(m.itemId));
++  const actual = selected.messages.filter((m) => pins.has(m.itemId));
++  if (
++    expected.length !== pins.size ||
++    expected.some((m, i) => m !== actual[i]) ||
++    historyCost(selected.messages, selected.context) > input.budget
++  )
++    return null;
++  return selected;
++}
+diff --git a/apps/server/src/orchestration-v2/ContextHandoffDelivery.ts b/apps/server/src/orchestration-v2/ContextHandoffDelivery.ts
+index 10e0b0e4c1c235150dfcd63ff6f273636a6642ba..92a7437d135b7f4125259c303afa1d07f3f4a829 100644
+--- a/apps/server/src/orchestration-v2/ContextHandoffDelivery.ts
++++ b/apps/server/src/orchestration-v2/ContextHandoffDelivery.ts
+@@ -1,3 +1,4 @@
++import { handoffMode, protectSelection, snapshotMark } from "./AgentHandoff.ts";
+ import { isCompactionCommandMessage } from "@t3tools/contracts";
+ import type {
+   OrchestrationV2ContextHandoff,
+@@ -105,13 +106,38 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
+       oldContext && historyCost([], `${coverage}\n${oldContext}`) + 512 <= budget
+         ? `${coverage}\n${oldContext}`
+         : coverage;
+-    const selected = selectHistory({
++    const selection = {
+       messages,
+       coverage: fullCoverage,
+       omittedItems: pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0),
+       omittedItemIds: pending.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
+       budget,
+-    });
++    };
++    let selected = selectHistory(selection);
++    const protectedHandoffs = pending.filter((h) => h.history?.agentHandoff !== undefined);
++    if (protectedHandoffs.length) {
++      const row = protectedHandoffs[0]!;
++      const history = row.history!;
++      const guard = history.agentHandoff!;
++      if (
++        pending.length !== 1 ||
++        handoffMode() !== "protect" ||
++        row.threadId !== input.providerThread.appThreadId ||
++        row.toProviderThreadId !== input.providerThread.id ||
++        guard.target !== input.providerThread.providerInstanceId ||
++        guard.mark !== snapshotMark(row, guard.target, guard.required, history.messages)
++      ) {
++        return yield* new AgentHandoffError();
++      }
++      // A prior receipt for this native session is T3's responsibility. Never
++      // reinsert those IDs, including on the native-to-inline fallback.
++      const required = guard.required.filter((id) => !input.alreadyDeliveredItemIds.has(id));
++      if (required.length) {
++        const checked = protectSelection(selection, selected, required);
++        if (!checked) return yield* new AgentHandoffError();
++        selected = checked;
++      }
++    }
+     if (historyCost(selected.messages, selected.context) > budget) {
+       if (input.deferInline)
+         return { context: "", delivered: Effect.void, unsent: Effect.void, inlineHandoffs: [] };
+@@ -193,3 +219,14 @@ export class ContextHandoffDeliveryUncertainError extends Schema.TaggedError<Con
+     return "Historical context delivery is uncertain; replace the native thread before retrying.";
+   }
+ }
++
++// Distinct from ContextHandoffBudgetError: do not silently retry a failed
++// guard on a fresh native session with a different history.
++export class AgentHandoffError extends Schema.TaggedError<AgentHandoffError>()(
++  "AgentHandoffError",
++  {},
++) {
++  override get message() {
++    return "Agent Handoff paused this transfer. Check the target, pending handoffs and context budget.";
++  }
++}
+diff --git a/apps/server/src/orchestration-v2/ContextHandoffService.ts b/apps/server/src/orchestration-v2/ContextHandoffService.ts
+index 6f8c7679bf7e7c73fc0b34db9d9fecb15ac8700f..6ec3f27658d0552b8cf7451cfc86d08b6acea5c5 100644
+--- a/apps/server/src/orchestration-v2/ContextHandoffService.ts
++++ b/apps/server/src/orchestration-v2/ContextHandoffService.ts
+@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+ import * as Schema from "effect/Schema";
+ 
++import { handoffMode, protectSelection, snapshotMark, switchRequirements } from "./AgentHandoff.ts";
+ import * as HistoryReads from "../diagnostics/HistoryReads.ts";
+ 
+ import {
+@@ -77,6 +78,7 @@ export interface ContextHandoffServiceV2Shape {
+     readonly threadId: ThreadId;
+     /** Thread the items came from, when it is not `threadId` (a fork's source). */
+     readonly sourceThreadId?: ThreadId;
++    readonly agentHandoffSwitch?: boolean;
+     readonly targetRunId: RunId;
+     readonly transferId: OrchestrationV2ContextHandoff["transferId"];
+     readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
+@@ -610,6 +612,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
+     )(function* (input: {
+       readonly threadId: ThreadId;
+       readonly sourceThreadId?: ThreadId;
++      readonly agentHandoffSwitch?: boolean;
+       readonly targetRunId: RunId;
+       readonly transferId: OrchestrationV2ContextHandoff["transferId"];
+       readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
+@@ -648,7 +651,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
+         ...input,
+         threadId: input.sourceThreadId ?? input.threadId,
+       });
+-      const selected = selectHistory({
++      const selection = {
+         messages: input.items.flatMap((item) => {
+           if ("skipped" in item) return [];
+           const message = historicalMessage(limitCommandOutput(withContextSources(item)));
+@@ -669,7 +672,53 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
+         }),
+         coverage,
+         budget: historyBudget,
+-      });
++      };
++      let selected = selectHistory(selection);
++      const mode =
++        input.agentHandoffSwitch &&
++        input.sourceThreadId === undefined &&
++        ((input.fromProviderInstanceId === "codex" &&
++          input.toProviderInstanceId === "antigravity") ||
++          (input.fromProviderInstanceId === "antigravity" &&
++            input.toProviderInstanceId === "codex"))
++          ? handoffMode()
++          : "off";
++      let agentHandoff;
++      if (mode !== "off") {
++        const info = switchRequirements(input.items, selection.messages, input.threadId);
++        const seen = new Set(selected.messages.map((m) => m.itemId));
++        const protectedSelection = info?.required.length
++          ? protectSelection(selection, selected, info.required)
++          : null;
++        if (mode === "observe") {
++          yield* Effect.logInfo("Agent Handoff: preparation", {
++            eligible: info !== null,
++            users: info?.users.size ?? 0,
++            missing: info?.required.filter((id) => !seen.has(id)).length ?? 0,
++            fits: protectedSelection !== null,
++          });
++        } else if (!info || (info.required.length && !protectedSelection)) {
++          return yield* new ContextHandoffPrepareError({
++            threadId: input.threadId,
++            targetRunId: input.targetRunId,
++            fromProviderThreadIds: Array.from(input.fromProviderThreadIds),
++            toProviderThreadId: input.toProviderThreadId,
++            cause: new Error("Agent Handoff: required history unavailable or over budget"),
++          });
++        } else if (protectedSelection) {
++          selected = protectedSelection;
++          agentHandoff = {
++            target: input.toProviderInstanceId,
++            required: info.required,
++            mark: snapshotMark(
++              { ...input, id: handoffId },
++              input.toProviderInstanceId,
++              info.required,
++              selected.messages,
++            ),
++          };
++        }
++      }
+       observe?.("handoff", input.items, selected.messages);
+       return {
+         id: handoffId,
+@@ -684,6 +733,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
+         summaryMessageId: null,
+         summaryText: renderHistory(selected.messages, selected.context),
+         history: {
++          ...(agentHandoff ? { agentHandoff } : {}),
+           messages: selected.messages,
+           coverage,
+           omittedItems: selected.omittedItems,
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index acee4c85bc09a7ef0d0d1616f40583520f90d2e8..628459db78f908bf3b5c970f827d3982160efefe 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -10538,6 +10538,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+                 ? "full_thread_summary"
+                 : "delta_since_target_last_seen",
+               items: providerSwitchItems,
++              agentHandoffSwitch:
++                providerSwitchInheritedItems.length === 0 &&
++                !requiresFullProviderSwitchContext &&
++                pendingForkTransfer === undefined &&
++                projection.thread.historyOrigin !== "v1_import",
+               runs: projection.runs,
+               createdAt: now,
+             })
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+index 0d16791fed8dd53e487937c195cd4b833c91d4e5..a365be72dc94f79adc2505f22a7c25165c3f1a12 100644
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -1491,6 +1491,13 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
+   history: Schema.optional(
+     Schema.Struct({
+       messages: Schema.Array(OrchestrationV2HistoricalMessage),
++      agentHandoff: Schema.optional(
++        Schema.Struct({
++          target: ProviderInstanceId,
++          required: Schema.Array(TurnItemId),
++          mark: Schema.String,
++        }),
++      ),
+       coverage: Schema.String,
+       omittedItems: NonNegativeInt,
+       omittedItemIds: Schema.optional(Schema.Array(TurnItemId)),
+diff --git a/packages/provider-core/src/server/handoffBudget.ts b/packages/provider-core/src/server/handoffBudget.ts
+index 835f5e3a6fb547a9ec1d66259deba4c5574e66a4..f5bc14f594ddc1e894a5b6a77fe12cb5d372ae50 100644
+--- a/packages/provider-core/src/server/handoffBudget.ts
++++ b/packages/provider-core/src/server/handoffBudget.ts
+@@ -270,6 +270,10 @@ export function selectHistory(input: {
+   readonly coverage: string;
+   readonly omittedItems?: number;
+   readonly omittedItemIds?: ReadonlyArray<string>;
++  readonly agentHandoff?: {
++    readonly pins: ReadonlySet<string>;
++    readonly allowed: ReadonlySet<string>;
++  };
+   readonly budget: number;
+ }) {
+   const messages = input.messages;
+@@ -306,6 +310,7 @@ export function selectHistory(input: {
+   const tryAdd = (index: number) => {
+     const message = messages[index];
+     if (message === undefined || selected.has(index) || message.text.length > remaining) return;
++    if (input.agentHandoff && !input.agentHandoff.allowed.has(message.itemId)) return;
+     // Selection visits items out of order. Reserve full IDs until we know which items are adjacent.
+     const cost = Math.max(
+       Buffer.byteLength(JSON.stringify(historyResponseItems([message], "")[1])) + 1,
+@@ -322,6 +327,12 @@ export function selectHistory(input: {
+   // A usage-limit resume or a bare /compact is still history, but it carries no new user instruction.
+   const isInstruction = (message: OrchestrationV2HistoricalMessage) =>
+     message.kind === "user_message" && !message.usageLimitResume && !isCompactionCommand(message);
++  if (input.agentHandoff) {
++    const { pins } = input.agentHandoff;
++    messages.forEach((row, i) => {
++      if (pins.has(row.itemId)) tryAdd(i);
++    });
++  }
+   tryAdd(messages.findLastIndex(isInstruction));
+   tryAdd(messages.findLastIndex((message) => message.kind === "assistant_message"));
+   tryAdd(messages.findIndex(isInstruction));
