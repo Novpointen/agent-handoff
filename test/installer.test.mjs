@@ -16,7 +16,10 @@ test('the T3 patch matches its digest and declared files', () => {
   const patch = readFileSync(join(dir, 't3-v0.1.17.patch'), 'utf8');
   assert.equal(createHash('sha256').update(patch).digest('hex'), manifest.patch);
   const paths = [...patch.matchAll(/^diff --git a\/(\S+) b\/\1$/gm)].map(m => m[1]);
-  assert.equal(paths.length, 7);
+  assert.equal(paths.length, 9);
+  const source = readFileSync(join(dir, '../../rules/AgentRules.ts'));
+  assert.equal(createHash('sha256').update(source).digest('hex'),
+    manifest.files['apps/server/src/orchestration-v2/AgentRules.ts'].after);
   assert.deepEqual(paths.sort(), Object.keys(manifest.files).sort());
   assert.ok(paths.every(p => /^(apps\/server\/src\/orchestration-v2|packages\/(contracts|provider-core)\/src)\//.test(p)));
 });

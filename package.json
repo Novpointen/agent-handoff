@@ -1,7 +1,7 @@
 {
   "name": "agent-handoff",
-  "version": "0.2.0",
-  "description": "Cross-agent history checks and an opt-in T3 Code server patch",
+  "version": "0.3.0",
+  "description": "Cross-agent history checks and opt-in shared prompt preferences for T3 Code",
   "license": "MIT",
   "private": true,
   "type": "module",

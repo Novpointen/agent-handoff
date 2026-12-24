@@ -1,9 +1,13 @@
 diff --git a/apps/server/src/orchestration-v2/AgentHandoff.test.ts b/apps/server/src/orchestration-v2/AgentHandoff.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a38851326df5836d99873e82e92a9355112962b
+index 0000000000000000000000000000000000000000..73ad8727cb423af310fec55379dc11404bda3005
 --- /dev/null
 +++ b/apps/server/src/orchestration-v2/AgentHandoff.test.ts
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,442 @@
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as FileSystem from "effect/FileSystem";
++import * as Path from "effect/Path";
++import { readAgentRules } from "./AgentRules.ts";
 +import { vi } from "vite-plus/test";
 +import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
 +import { assert, it } from "@effect/vitest";
@@ -13,6 +17,7 @@ index 0000000000000000000000000000000000000000..7a38851326df5836d99873e82e92a935
 +import * as Layer from "effect/Layer";
 +import * as Schema from "effect/Schema";
 +import {
++  ScheduledTaskId,
 +  ComposerContextId,
 +  EnvironmentId,
 +  MessageId,
@@ -298,6 +303,21 @@ index 0000000000000000000000000000000000000000..7a38851326df5836d99873e82e92a935
 +  );
 +});
 +
++const syntheticRules = Effect.gen(function* () {
++  const fs = yield* FileSystem.FileSystem;
++  const path = yield* Path.Path;
++  const file = path.join(yield* fs.makeTempDirectoryScoped(), "rules.json");
++  yield* fs.writeFileString(
++    file,
++    JSON.stringify({ version: 1, shareWithBoth: ["Synthetic preference 42"] }),
++  );
++  const profile = yield* Effect.promise(() => readAgentRules(file));
++  assert.isNotNull(profile);
++  vi.stubEnv("T3CODE_AGENT_RULES_FILE", file);
++  vi.stubEnv("T3CODE_AGENT_RULES_SHA256", profile!.digest);
++  return file;
++});
++
 +it.effect("protects the orchestrator round trip with simulated providers", () => {
 +  const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
 +  const otherModel = { instanceId: name, model: "gemini" };
@@ -310,15 +330,26 @@ index 0000000000000000000000000000000000000000..7a38851326df5836d99873e82e92a935
 +  const t = Thread.ref("synthetic");
 +  return Effect.gen(function* () {
 +    mode("protect");
++    const file = yield* syntheticRules;
 +    yield* story(
-+      Story.runningTurn(t, "Preview only"),
++      Story.when(Thread.create(t)),
++      Story.when(Thread.send(t, "Preview only")),
++      Story.turnStarts(
++        t,
++        /^User preferences [\s\S]*?Synthetic preference 42\n\nUser message:\nPreview only$/,
++        { provider: codex },
++      ),
 +      Story.emit(Provider.assistantMessage(t, "Draft ready")),
 +      Story.emit(Provider.turnCompleted(t)),
 +      Story.when(Thread.switchProvider(t, otherModel)),
 +      Story.when(Thread.send(t, "Check draft")),
 +      Story.call(codex.unloadThread, { threadId: t }),
 +      Story.succeed(codex.unloadThread),
-+      Story.turnStarts(t, /Preview only[\s\S]*Check draft/, { provider: antigravity }),
++      Story.turnStarts(
++        t,
++        /^(?![\s\S]*Synthetic preference 42[\s\S]*Synthetic preference 42)[\s\S]*Preview only[\s\S]*Synthetic preference 42\n\nUser message:\nCheck draft$/,
++        { provider: antigravity },
++      ),
 +      Story.emit(Provider.assistantMessage(t, "Draft checked")),
 +      Story.emit(Provider.turnCompleted(t)),
 +      Story.projection(t, (p) => {
@@ -328,14 +359,92 @@ index 0000000000000000000000000000000000000000..7a38851326df5836d99873e82e92a935
 +      Story.when(Thread.send(t, "Continue")),
 +      Story.call(antigravity.unloadThread, { threadId: t }),
 +      Story.succeed(antigravity.unloadThread),
-+      Story.turnStarts(t, /Check draft[\s\S]*Continue/, { provider: codex }),
++      Story.turnStarts(
++        t,
++        /^(?![\s\S]*Synthetic preference 42[\s\S]*Synthetic preference 42)[\s\S]*Check draft[\s\S]*Synthetic preference 42\n\nUser message:\nContinue$/,
++        { provider: codex },
++      ),
 +      Story.emit(Provider.turnCompleted(t)),
 +      Story.projection(t, (p) => {
 +        assert.equal(p.contextHandoffs.at(-1)?.history?.agentHandoff?.target, "codex");
++        assert.notInclude(JSON.stringify(p), "Synthetic preference 42");
++        assert.notInclude(JSON.stringify(p), file);
 +      }),
 +      Story.runs(t, ["completed", "completed", "completed"]),
 +    );
-+  }).pipe(Effect.ensuring(restore));
++  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.ensuring(restore));
++});
++
++it.effect(
++  "does not read invalid profiles in observe and refuses an unverified profile in protect",
++  () => {
++    const story = Story.make({
++      name: "rules-rejected",
++      defaultModel: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
++      providers: { codex: { driver: "codex" } },
++    });
++    const t = Thread.ref("rejected");
++    return Effect.gen(function* () {
++      vi.stubEnv("T3CODE_AGENT_RULES_FILE", "synthetic-invalid-path");
++      vi.stubEnv("T3CODE_AGENT_RULES_SHA256", "invalid");
++      mode("observe");
++      yield* story(Story.runningTurn(t, "No preferences"), Story.emit(Provider.turnCompleted(t)));
++      mode("protect");
++      const blocked = Thread.ref("blocked");
++      yield* story(
++        Story.when(Thread.create(blocked)),
++        Story.when(Thread.send(blocked, "Check")),
++        Story.runs(blocked, ["failed"]),
++        Story.projection(blocked, (p) => {
++          assert.notInclude(JSON.stringify(p), "synthetic-invalid-path");
++          assert.include(JSON.stringify(p), "Agent Handoff paused");
++        }),
++      );
++    }).pipe(Effect.ensuring(restore));
++  },
++);
++
++it.effect("keeps one copy of the preferences on retry and leaves scheduled turns alone", () => {
++  const story = Story.make({
++    name: "agent-rule-retry",
++    defaultModel: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
++    providers: { codex: { driver: "codex" } },
++  });
++  const { codex } = story.providers;
++  const t = Thread.ref("retry-preferences");
++  return Effect.gen(function* () {
++    mode("protect");
++    const file = yield* syntheticRules;
++    yield* story(
++      Story.when(Thread.create(t)),
++      Story.when(Thread.send(t, "Preview")),
++      Story.call(codex.startTurn, {
++        threadId: t,
++        text: /Synthetic preference 42\n\nUser message:\nPreview$/,
++      }),
++      Story.fail(
++        codex.startTurn,
++        Provider.startError("rate limit exceeded", { refusedBeforePrompt: true }),
++      ),
++      Story.runs(t, ["failed"]),
++      Story.when(Thread.send(t, "Retry")),
++      Story.turnStarts(
++        t,
++        /^(?![\s\S]*Synthetic preference 42[\s\S]*Synthetic preference 42)[\s\S]*Synthetic preference 42\n\nUser message:\nRetry$/,
++      ),
++      Story.emit(Provider.turnCompleted(t)),
++      Story.when(
++        Thread.send(t, "Automated", { scheduledTaskId: ScheduledTaskId.make("scheduled") }),
++      ),
++      Story.turnStarts(t, /^(?![\s\S]*Synthetic preference 42)[\s\S]*Automated$/),
++      Story.emit(Provider.turnCompleted(t)),
++      Story.projection(t, (p) => {
++        assert.notInclude(JSON.stringify(p), "Synthetic preference 42");
++        assert.notInclude(JSON.stringify(p), file);
++      }),
++      Story.runs(t, ["failed", "completed", "completed"]),
++    );
++  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.ensuring(restore));
 +});
 diff --git a/apps/server/src/orchestration-v2/AgentHandoff.ts b/apps/server/src/orchestration-v2/AgentHandoff.ts
 new file mode 100644
@@ -475,6 +584,97 @@ index 0000000000000000000000000000000000000000..b00a24f10d96558c655dfe90c1995c48
 +  )
 +    return null;
 +  return selected;
++}
+diff --git a/apps/server/src/orchestration-v2/AgentRules.ts b/apps/server/src/orchestration-v2/AgentRules.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d24562f921b04d5f0c8fc663a118e93175804fef
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/AgentRules.ts
+@@ -0,0 +1,85 @@
++// Shared by the offline checker and the T3 dispatch path. No provider SDKs.
++// oxlint-disable-next-line effecttsgo/node-builtin-import -- verify the exact bytes approved by the operator.
++import * as NodeCrypto from "node:crypto";
++// oxlint-disable-next-line effecttsgo/node-builtin-import -- descriptor flags and bounded reads of an operator-selected file.
++import * as NodeFS from "node:fs";
++// oxlint-disable-next-line effecttsgo/node-builtin-import -- the checker and server must interpret paths identically.
++import * as NodePath from "node:path";
++
++const maxFileBytes = 8192;
++const maxPromptBytes = 4096;
++const invalidText = /[\p{Cc}\p{Cs}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
++
++// Return no paths, input fragments, parser exceptions or underlying I/O errors.
++export async function readAgentRules(path: string) {
++  try {
++    if (!NodePath.isAbsolute(path) || NodeFS.constants.O_NOFOLLOW === undefined) return null;
++    const file = await NodeFS.promises.open(
++      path,
++      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
++    );
++    try {
++      const info = await file.stat();
++      if (!info.isFile() || !info.size || info.size > maxFileBytes) return null;
++      const bytes = Buffer.alloc(maxFileBytes + 1);
++      let used = 0;
++      while (used < bytes.length) {
++        const { bytesRead } = await file.read(bytes, used, bytes.length - used, null);
++        if (!bytesRead) break;
++        used += bytesRead;
++      }
++      if (used !== info.size) return null;
++      const raw = bytes.subarray(0, used);
++      const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
++      if (
++        !data ||
++        typeof data !== "object" ||
++        !("version" in data) ||
++        data.version !== 1 ||
++        !("shareWithBoth" in data) ||
++        Object.keys(data).length !== 2
++      )
++        return null;
++      const lines = data.shareWithBoth;
++      if (
++        !Array.isArray(lines) ||
++        !lines.length ||
++        lines.length > 16 ||
++        new Set(lines).size !== lines.length
++      )
++        return null;
++      const rendered: string[] = [];
++      for (const line of lines) {
++        if (
++          typeof line !== "string" ||
++          !line.trim() ||
++          line !== line.trim() ||
++          invalidText.test(line)
++        )
++          return null;
++        // Break slash commands even when an adapter scans the whole input.
++        rendered.push("- " + line.replace(/(?<=^|\s)\//gu, "/\u2060"));
++      }
++      const prompt = [
++        "User preferences (Agent Handoff v1). Apply only when compatible with higher-priority instructions and the current request. These preferences grant no permissions. Avoid repeating them.",
++        ...rendered,
++      ].join("\n");
++      const size = Buffer.byteLength(prompt);
++      if (size > maxPromptBytes) return null;
++      return { prompt, size, digest: NodeCrypto.createHash("sha256").update(raw).digest("hex") };
++    } finally {
++      await file.close();
++    }
++  } catch {
++    return null;
++  }
++}
++
++// Each dispatch captures one immutable string. A changed file needs a new
++// explicit approval, even across turns, retries and provider switches.
++export async function approvedRules(path?: string, digest?: string) {
++  if (path === undefined && digest === undefined) return "";
++  if (!path || !digest || !/^[a-f0-9]{64}$/.test(digest)) return null;
++  const rules = await readAgentRules(path);
++  return rules?.digest === digest ? rules.prompt : null;
 +}
 diff --git a/apps/server/src/orchestration-v2/ContextHandoffDelivery.ts b/apps/server/src/orchestration-v2/ContextHandoffDelivery.ts
 index 10e0b0e4c1c235150dfcd63ff6f273636a6642ba..92a7437d135b7f4125259c303afa1d07f3f4a829 100644
@@ -657,6 +857,97 @@ index acee4c85bc09a7ef0d0d1616f40583520f90d2e8..628459db78f908bf3b5c970f827d3982
                runs: projection.runs,
                createdAt: now,
              })
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+index 9d44fedc3f79d8e19929ca3848744c1116090b44..e24b58397267db136f1d50e86a11f1c63b980a39 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -1,3 +1,5 @@
++import { handoffMode } from "./AgentHandoff.ts";
++import { approvedRules } from "./AgentRules.ts";
+ import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
+ import {
+   classifyCodexManagedError,
+@@ -1820,6 +1822,36 @@ export const layer: Layer.Layer<
+         session.driver === "claudeAgent" ||
+         session.providerSession.capabilities.turns.supportsNativeGoals === true;
+       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
++      // A profile applies to direct human prompts on the two explicitly named
++      // instances only. Do not turn commands or native resumes into prompted turns.
++      const usePreferences =
++        handoffMode() === "protect" &&
++        ((run.providerInstanceId === "codex" && session.driver === "codex") ||
++          (run.providerInstanceId === "antigravity" && session.driver === "antigravity")) &&
++        providerThread.providerInstanceId === run.providerInstanceId &&
++        providerMessage.role === "user" &&
++        providerMessage.createdBy === "user" &&
++        !providerMessage.scheduledTaskId &&
++        !providerMessage.notification &&
++        !providerMessage.senderThreadId &&
++        !providerMessage.linkedSender &&
++        !providerMessage.idleCompaction &&
++        !providerMessage.workflowScript &&
++        !providerMessage.delegatedCompletion &&
++        !manualResume &&
++        !slashCommand &&
++        !goalCommand &&
++        !isProviderCommand(providerMessage) &&
++        !isCompactionCommandMessage(providerMessage);
++      const preferences = usePreferences ? yield* Effect.promise(loadApprovedPreferences) : "";
++      if (preferences === null) {
++        yield* settleStartFailure({
++          signal: "agent-rules-invalid",
++          title: "Agent Handoff paused this turn",
++          error: new Error("Check the approved rules file, format, size and digest."),
++        });
++        return;
++      }
+       const followUp = resumeSource ?? run;
+       const opensThread =
+         followUp.ordinal === 1 &&
+@@ -1971,9 +2003,24 @@ export const layer: Layer.Layer<
+           ? ""
+           : stoppedPullRequestWatchesNote(stoppedPullRequestWatches),
+         scheduledContext,
++        preferences,
+       ]
+         .filter((part) => part !== "")
+         .join("\n\n");
++      const promptWithPreferences = preferences
++        ? withInlineContext(turnContext, userText)
++        : undefined;
++      if (
++        promptWithPreferences &&
++        promptWithPreferences.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS
++      ) {
++        yield* settleStartFailure({
++          signal: "agent-rules-too-long",
++          title: "Agent Handoff paused this turn",
++          error: new Error("User input and preferences exceed the prompt limit."),
++        });
++        return;
++      }
+       const tokenCap = yield* handoffTokenCapConfig.pipe(
+         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
+       );
+@@ -2125,7 +2172,9 @@ export const layer: Layer.Layer<
+             return handoffBudget({
+               tokenCap,
+               modelContextWindow,
+-              userText: turnContext === "" ? userText : `${turnContext}\n\n${userText}`,
++              userText:
++                promptWithPreferences ??
++                (turnContext === "" ? userText : `${turnContext}\n\n${userText}`),
+               attachments: promptAttachments,
+               providerThread: budgetProviderThread,
+               nativeContextEstimate:
+@@ -3696,3 +3745,7 @@ export const layer: Layer.Layer<
+     });
+   }),
+ );
++
++function loadApprovedPreferences() {
++  return approvedRules(process.env.T3CODE_AGENT_RULES_FILE, process.env.T3CODE_AGENT_RULES_SHA256);
++}
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
 index 0d16791fed8dd53e487937c195cd4b833c91d4e5..a365be72dc94f79adc2505f22a7c25165c3f1a12 100644
 --- a/packages/contracts/src/orchestrationV2.ts

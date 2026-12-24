@@ -7,3 +7,7 @@ local/
 *.local.json
 *.private.json
 coverage/
+# Only the public template belongs under rules/.
+rules/*.json
+!rules/example.json
+*.rules.json
